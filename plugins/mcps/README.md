@@ -56,16 +56,19 @@ and `/resume` applies the target session's own choices.
 A server whose entry has `"enabled": false`, or whose name is in the user
 `disabledServers` denylist, has no connection and no tools, so the active tool set
 cannot switch it. `/mcps` switches it on through the session's own MCP manager
-instead:
+instead, which hands the tools to the session through the callback startup uses,
+so they mount under `xd://` like any configured server's:
 
-1. Host discovery supplies the server's full definition, re-read from disk. The
-   extension calls the capability loader that `loadAllMCPConfigs` wraps, minus its
-   suppression step, so every source format and its environment expansion behave
-   as at startup.
-2. `MCPManager.connectServers` connects the server and hands its tools to the
-   session through the callback startup uses, so they mount under `xd://` like
-   any configured server's.
-3. Switching the server off again disconnects it; config is the authority again.
+- **omp 19:** `MCPManager.mountServer(name, undefined)` loads the definition itself,
+  ignoring that config disables it and writing nothing, connects it, and settles
+  once the session lists the tools. Switching the server off calls `unmountServer`.
+- **omp 18:** host discovery supplies the definition, re-read from disk. The
+  extension calls the capability loader that `loadAllMCPConfigs` wraps, minus its
+  suppression step, so every source format and its environment expansion behave as
+  at startup. `MCPManager.connectServers` connects the server and `disconnectServer`
+  tears it down.
+
+Either way, config is the authority again once the server is switched off.
 
 While a change is pending, the row says `connects on apply` or
 `disconnects on apply`; once the server runs, it reads `enabled this session`. A
@@ -78,6 +81,21 @@ The switch lasts until the session ends:
 - `/mcp reload` and `/reload-plugins` reconnect the manager from config alone,
   which drops the server. The next prompt brings it back.
 - `/new` disconnects it.
+
+## Vibe mode
+
+Vibe mode cuts the director's tool set to `read`, `todo` and the `vibe_*` tools and
+restores the earlier set when it ends. The director has no MCP tool to switch while
+it runs, and restoring one would hand it a tool it is not meant to have. So in
+vibe mode `/mcps` only **records** switches of servers that are running; the modal
+footer and the confirmation line both say so. Connecting or disconnecting a server
+that config disables still happens at once, because the workers vibe spawns are
+subagents and get the manager's tools at spawn.
+
+When vibe mode ends, the host puts the earlier tool set back and, if a server
+connected or refreshed in the meantime, enables every MCP tool. A `mode_changed`
+handler then applies the recorded switches: a server switched off during vibe mode
+is off again before the director's next turn, and one switched on is restored.
 
 ## Subagents
 
@@ -124,13 +142,22 @@ config-disabled server: the tool refresh that triggers remounts everything first
 
 ## Requirements
 
-The modal is a real TUI component rendered through `ctx.ui.custom({ overlay: true })`,
+The modal is a view object rendered through `ctx.ui.custom({ overlay: true })`,
 which the interactive TUI provides and the RPC, ACP, and print modes stub out.
 Outside the TUI, `/mcps` reports the current state as a notification instead of
-opening.
+opening. omp 18 centers the modal; omp 19 docks it at the bottom edge at full width.
 
-Switching on a config-disabled server needs a session with MCP enabled and imports
-host modules at runtime: `MCPManager` from `@oh-my-pi/pi-coding-agent/mcp`, the
-capability loader from `@oh-my-pi/pi-coding-agent/discovery`, and that loader's
-file cache from `@oh-my-pi/pi-coding-agent/capability/fs`. Without an MCP manager,
-those rows stay informational.
+The extension imports nothing from `@oh-my-pi/pi-tui`. omp 19 removed `Key`,
+`matchesKey`, `padding`, `truncateToWidth`, `visibleWidth` and `Component` from it,
+and a named import the host no longer exports stops the whole plugin from loading.
+Key decoding (plain, SS3/CSI, kitty and `modifyOtherKeys` encodings) and width math
+(`Bun.stringWidth`) are local.
+
+Switching on a config-disabled server needs a session with MCP enabled. The host
+modules it uses load on demand: `MCPManager` from `@oh-my-pi/pi-coding-agent/mcp`,
+and on omp 18 also the capability loader from `@oh-my-pi/pi-coding-agent/discovery`
+and its file cache from `@oh-my-pi/pi-coding-agent/capability/fs`. The manager's
+methods are probed rather than assumed. Without a usable MCP manager, those rows
+stay informational.
+
+Tested on omp 18.18.7 and omp 19.8.2.

@@ -1,17 +1,6 @@
 import { readdirSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
-import { clearCache as clearDiscoveryFileCache } from "@oh-my-pi/pi-coding-agent/capability/fs";
-import { loadCapability } from "@oh-my-pi/pi-coding-agent/discovery";
-import { MCPManager } from "@oh-my-pi/pi-coding-agent/mcp";
-import {
-  type Component,
-  Key,
-  matchesKey,
-  padding,
-  truncateToWidth,
-  visibleWidth,
-} from "@oh-my-pi/pi-tui";
 import type { ExtensionAPI } from "@oh-my-pi/pi-coding-agent";
 
 // `/mcps` — session-only on/off switch for MCP servers.
@@ -27,18 +16,32 @@ import type { ExtensionAPI } from "@oh-my-pi/pi-coding-agent";
 //
 // A server disabled in config (`enabled: false` or `disabledServers`) has no
 // connection and no tools to activate, so switching it on goes through the
-// session's own `MCPManager` instead: host discovery supplies the definition,
-// the manager connects it and hands its tools to the session exactly as it does
-// at startup, and switching it off disconnects it again. Still nothing is written
-// to `mcp.json`.
+// session's own `MCPManager` instead: the manager connects it and hands its tools
+// to the session exactly as it does at startup, and switching it off disconnects
+// it again. Still nothing is written to `mcp.json`.
 //
 // Every apply passes the FULL desired name list, never an incremental diff, so a
 // stale snapshot can never silently demote unrelated tools.
 //
+// While vibe mode runs, the director's tool set is not ours to change: vibe cuts it
+// to `read`, `todo` and `vibe_*`, and restores the earlier set on exit. Writing MCP
+// names into it would hand the director tools it is not meant to have, and a
+// switch-off finds nothing to drop. So `apply` only records the switches while vibe
+// is on, and the `mode_changed` that ends it applies them.
+//
 // Why a hand-rolled overlay instead of `ctx.ui.select()`: the built-in selector
 // routes space into its own search filter, so space-to-toggle is impossible there,
 // and its two-line option rendering (label + description) shifts the list layout as
-// the cursor moves. A `Component` under `ctx.ui.custom()` owns both.
+// the cursor moves. A rows object under `ctx.ui.custom()` owns both.
+//
+// Host compatibility. This module imports nothing from the host when it loads. omp 19
+// replaced `@oh-my-pi/pi-tui`: `Key`, `matchesKey`, `padding`, `truncateToWidth`,
+// `visibleWidth` and `Component` are gone from it, and a named import that no longer
+// exists fails the whole module before `/mcps` is registered. So key decoding and
+// width math are local, the overlay is a plain `{ render, handleInput }` object that
+// both generations of `ctx.ui.custom()` accept, and the MCP manager is imported on
+// demand and probed method by method (`mountServer` on omp 19, `connectServers` on
+// omp 18) instead of assumed.
 
 /**
  * Custom session entry holding this session's switches. The type string predates
@@ -60,6 +63,8 @@ const TOOL_REFRESH_DRAIN_MS = 5_000;
 
 interface ToolInfoLike {
   name: string;
+  /** The server this tool belongs to, as configured; absent on hosts that predate it. */
+  mcpServerName?: string;
   sourceInfo?: { source?: string };
 }
 
@@ -77,20 +82,43 @@ interface BoxGlyphs {
 interface ThemeLike {
   fg(token: string, text: string): string;
   bold(text: string): string;
-  boxRound: BoxGlyphs;
+  /** omp 19: glyph sets live under `symbols`, and `box` is the rounded outline. */
+  symbols?: { box?: BoxGlyphs };
+  /** omp 18: the rounded outline. */
+  boxRound?: BoxGlyphs;
 }
 
-interface TuiLike {
-  setFocus(component: unknown): void;
-  requestRender(): void;
+/**
+ * What `ctx.ui.custom()` hands its factory. omp 18 passes the whole TUI and leaves
+ * focusing an overlay to the factory; omp 19 passes a smaller host without `setFocus`
+ * and focuses the view itself.
+ */
+interface UiHostLike {
+  requestRender?(): void;
+  setFocus?(component: unknown): void;
+  /** omp 19: the terminal's size in cells. */
+  size?(): { columns: number; rows: number };
+}
+
+/** The view `ctx.ui.custom()` draws: a rows object, which omp 19 takes as is and omp 18 as a `Component`. */
+interface ModalView {
+  focused: boolean;
+  render(width: number): string[];
+  handleInput(data: string): void;
+  invalidate(): void;
 }
 
 interface UiLike {
   notify(message: string, type?: "info" | "warning" | "error"): void;
   custom<T>(
-    factory: (tui: TuiLike, theme: ThemeLike, keybindings: unknown, done: (result: T) => void) => Component,
+    factory: (ui: UiHostLike, theme: ThemeLike, keybindings: unknown, done: (result: T) => void) => ModalView,
     options?: { overlay?: boolean; overlayOptions?: Record<string, unknown> },
   ): Promise<T>;
+}
+
+/** The built-in modes (`SessionModeState`); a host without vibe mode leaves `vibe` out. */
+interface ModeStateLike {
+  vibe?: { status?: string };
 }
 
 interface CtxLike {
@@ -103,23 +131,37 @@ interface CtxLike {
   sessionManager: {
     getBranch(): Iterable<{ type?: string; customType?: string; data?: unknown }>;
   };
+  /** Direct view of the built-in modes; absent where the host does not expose them. */
+  sessionModes?: { getState(): ModeStateLike };
 }
 
 /** Connect-time server config (`MCPServerConfig`, `mcp/types.ts`). */
 type ConnectConfig = Record<string, unknown>;
 
-/** The slice of the session's `MCPManager` used to run config-off servers. */
+type ConnectionStatus = "connected" | "connecting" | "disconnected";
+
+/**
+ * The slice of the session's `MCPManager` used to run config-off servers. Every member
+ * is optional because the host generations expose different ones. omp 19 mounts a
+ * server by name (`mountServer`, which loads the config itself, and `unmountServer`)
+ * and lists what it knows (`listServers`). omp 18 connects a config discovered here
+ * (`connectServers`, then `waitForStartup`), tears one down with `disconnectServer`,
+ * and reports names and status separately.
+ */
 interface McpManagerLike {
-  getAllServerNames(): string[];
-  getConnectionStatus(name: string): "connected" | "connecting" | "disconnected";
-  connectServers(
+  mountServer?(name: string, config: undefined): Promise<unknown>;
+  unmountServer?(name: string): Promise<void>;
+  listServers?(): { name: string; status: ConnectionStatus }[];
+  getAllServerNames?(): string[];
+  getConnectionStatus?(name: string): ConnectionStatus;
+  connectServers?(
     configs: Record<string, ConnectConfig>,
     sources: Record<string, unknown>,
     onStatus: undefined,
     startupTimeoutMs: number,
   ): Promise<{ errors: Map<string, string> }>;
-  waitForStartup(timeoutMs: number): Promise<unknown>;
-  disconnectServer(name: string): Promise<void>;
+  waitForStartup?(timeoutMs: number): Promise<unknown>;
+  disconnectServer?(name: string): Promise<void>;
 }
 
 /** Canonical server record from host discovery (`MCPServer`, `capability/mcp.ts`). */
@@ -158,7 +200,7 @@ interface ServerRow {
   state: ServerState;
   /** Suppressed by config: switching it on connects it for this session, switching it off disconnects it. */
   configOff: boolean;
-  /** Best-effort failure text recovered from the session log. */
+  /** Why the server is not running: the manager's own record on omp 19, the session log before that. */
   error?: string;
 }
 
@@ -175,6 +217,142 @@ function agentDir(): string {
   return profile ? join(home, ".omp", "profiles", profile, "agent") : join(home, ".omp", "agent");
 }
 
+// ---------------------------------------------------------------------------
+// Terminal helpers
+//
+// Local on purpose: omp 19 dropped `visibleWidth`, `truncateToWidth`, `padding`,
+// `Key` and `matchesKey` from `@oh-my-pi/pi-tui`, and a named import the host no
+// longer exports stops the whole module from loading.
+// ---------------------------------------------------------------------------
+
+// omp runs extensions on Bun, and `stringWidth` is the column measure its own
+// renderer uses, so rows this module pads line up with the frame around them.
+declare const Bun: { stringWidth(text: string): number };
+
+/** One SGR/CSI sequence or OSC string, matched at the sticky `lastIndex`. */
+const ESCAPE_SEQUENCE = /\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\))/y;
+const GRAPHEMES = new Intl.Segmenter(undefined, { granularity: "grapheme" });
+
+/** `text` cut to at most `width` columns. Escapes cost no columns and survive the cut. */
+function cut(text: string, width: number): string {
+  let out = "";
+  let used = 0;
+  let styled = false;
+  for (let i = 0; i < text.length; ) {
+    ESCAPE_SEQUENCE.lastIndex = i;
+    const escape = ESCAPE_SEQUENCE.exec(text);
+    if (escape) {
+      out += escape[0];
+      i = ESCAPE_SEQUENCE.lastIndex;
+      styled = true;
+      continue;
+    }
+    const next = text.indexOf("\x1b", i + 1);
+    const end = next < 0 ? text.length : next;
+    for (const { segment } of GRAPHEMES.segment(text.slice(i, end))) {
+      const columns = Bun.stringWidth(segment);
+      if (used + columns > width) return styled ? `${out}\x1b[0m` : out;
+      out += segment;
+      used += columns;
+    }
+    i = end;
+  }
+  return out;
+}
+
+/** `text` padded or cut to exactly `width` columns. */
+function fit(text: string, width: number): string {
+  if (width <= 0) return "";
+  const shown = Bun.stringWidth(text);
+  if (shown === width) return text;
+  if (shown < width) return text + " ".repeat(width - shown);
+  const cutText = cut(text, width);
+  return cutText + " ".repeat(Math.max(0, width - Bun.stringWidth(cutText)));
+}
+
+/** What the modal does with a key press. */
+type ModalKey = "up" | "down" | "toggle" | "cancel";
+
+const CTRL = 4;
+/** Caps Lock and Num Lock ride along in kitty/xterm modifier fields and change nothing here. */
+const LOCK_MODIFIERS = 64 | 128;
+
+function plainKey(codepoint: number, modifiers: number): ModalKey | undefined {
+  if (modifiers === CTRL) return codepoint === 99 ? "cancel" : undefined; // ctrl+c
+  if (modifiers !== 0) return undefined;
+  switch (codepoint) {
+    case 27:
+      return "cancel";
+    case 13:
+    case 32:
+      return "toggle";
+    case 107:
+      return "up";
+    case 106:
+      return "down";
+    default:
+      return undefined;
+  }
+}
+
+/** The modifier bits of a `mods[:event]` field (`CSI` sends them 1-based); `undefined` for a key release. */
+function modifierBits(field: string | undefined): number | undefined {
+  const [mods = "", event = ""] = (field ?? "").split(":");
+  if (event === "3") return undefined;
+  return ((Number(mods) || 1) - 1) & ~LOCK_MODIFIERS;
+}
+
+/**
+ * Decode one raw key press, as `handleInput` receives it, into the modal's action.
+ * Terminals disagree on how they send even these few keys: plain bytes, SS3 and CSI
+ * arrows, xterm `modifyOtherKeys` (`CSI 27;mods;code ~`), and the kitty keyboard
+ * protocol (`CSI code[:alternates];mods[:event] u`, which omp 19 asks for). Anything
+ * else — pastes, mouse reports, other keys — is `undefined`.
+ */
+function decodeKey(data: string): ModalKey | undefined {
+  switch (data) {
+    case "\x1b":
+    case "\x03":
+      return "cancel";
+    case " ":
+    case "\r":
+    case "\n":
+      return "toggle";
+    case "\x1b[A":
+    case "\x1bOA":
+    case "k":
+      return "up";
+    case "\x1b[B":
+    case "\x1bOB":
+    case "j":
+      return "down";
+  }
+  const csi = /^\x1b\[([\d:;]*)([A-Za-z~])$/.exec(data);
+  if (!csi) return undefined;
+  const params = (csi[1] ?? "").split(";");
+  const bits = modifierBits(params[1]);
+  if (bits === undefined) return undefined;
+  switch (csi[2]) {
+    case "A":
+      return bits === 0 ? "up" : undefined;
+    case "B":
+      return bits === 0 ? "down" : undefined;
+    case "u": {
+      // `code[:shifted[:base layout key]]`: a shortcut follows the key's base layout, so ctrl+c still works on non-Latin layouts.
+      const [code = "", , base = ""] = (params[0] ?? "").split(":");
+      return plainKey(bits === CTRL && base ? Number(base) : Number(code), bits);
+    }
+    case "~":
+      return params[0] === "27" ? plainKey(Number(params[2]), bits) : undefined;
+    default:
+      return undefined;
+  }
+}
+
+/** Whether vibe mode is on for this session; false where the host exposes no modes. */
+function vibeActive(ctx: CtxLike): boolean {
+  return ctx.sessionModes?.getState().vibe?.status === "active";
+}
 
 // ---------------------------------------------------------------------------
 // Configuration
@@ -217,7 +395,8 @@ const configCache = new Map<string, McpConfig>();
  * suppressed by `enabled: false` or `disabledServers` never reaches the MCP manager
  * at all, so no live runtime state lists it. The scan is synchronous and cheap
  * enough to back the per-turn reconcile; connecting a config-off server needs its
- * full definition, which comes from host discovery instead (`discoverDefinitions`).
+ * full definition, which comes from the host instead (`mountServer` on omp 19,
+ * discovery on omp 18).
  */
 function readMcpConfig(cwd: string): McpConfig {
   const cached = configCache.get(cwd);
@@ -288,13 +467,23 @@ function configEnabled(config: McpConfig, name: string): boolean {
  * Every server definition host discovery finds, by name, config-off ones
  * included. `loadAllMCPConfigs` drops those through its `suppress` hook, so this
  * calls the capability loader underneath it without one. `all` is in precedence
- * order, so the first record per name is the one that owns the name.
+ * order, so the first record per name is the one that owns the name. Only omp 18
+ * needs this: omp 19 loads the definition itself (`mountServer`).
  */
 async function discoverDefinitions(cwd: string): Promise<Map<string, DiscoveredServer>> {
+  // Dynamic import on purpose: host-internal subpaths are no stable extension API, and a
+  // static import of one the host moved fails the whole module before `/mcps` registers.
+  const [{ clearCache }, { loadCapability }] = (await Promise.all([
+    import("@oh-my-pi/pi-coding-agent/capability/fs"),
+    import("@oh-my-pi/pi-coding-agent/discovery"),
+  ])) as unknown as [
+    { clearCache(): void },
+    { loadCapability(id: string, options: { cwd: string }): Promise<{ all: DiscoveredServer[] }> },
+  ];
   // Discovery caches file reads for the whole process; drop them so an edit made
   // since startup is seen, as the modal's own rescan sees it (`/mcp reload` does the same).
-  clearDiscoveryFileCache();
-  const result = (await loadCapability("mcps", { cwd })) as unknown as { all: DiscoveredServer[] };
+  clearCache();
+  const result = await loadCapability("mcps", { cwd });
   const byName = new Map<string, DiscoveredServer>();
   for (const server of result.all) if (!byName.has(server.name)) byName.set(server.name, server);
   return byName;
@@ -330,9 +519,34 @@ function toConnectConfig(server: DiscoveredServer): ConnectConfig {
   return config;
 }
 
-/** The top-level session's MCP manager (subagents share it); absent when MCP is off. */
-function mcpManager(): McpManagerLike | undefined {
-  return MCPManager.instance() as unknown as McpManagerLike | undefined;
+/**
+ * The top-level session's MCP manager (subagents share it); `undefined` when MCP is
+ * off or the host module is not there. Imported on demand, so a host that moved it
+ * costs the connect feature and not the whole extension.
+ */
+async function mcpManager(): Promise<McpManagerLike | undefined> {
+  try {
+    // Dynamic import on purpose, for the same reason as in `discoverDefinitions`.
+    const host = (await import("@oh-my-pi/pi-coding-agent/mcp")) as unknown as {
+      MCPManager?: { instance?(): McpManagerLike | undefined };
+    };
+    return host.MCPManager?.instance?.();
+  } catch {
+    return undefined;
+  }
+}
+
+/** Connection status of every server the manager knows: configured, mounted or failed. */
+function serverStatuses(manager: McpManagerLike): Map<string, ConnectionStatus> {
+  const statuses = new Map<string, ConnectionStatus>();
+  if (manager.listServers) {
+    for (const server of manager.listServers()) statuses.set(server.name, server.status);
+  } else {
+    for (const name of manager.getAllServerNames?.() ?? []) {
+      statuses.set(name, manager.getConnectionStatus?.(name) ?? "disconnected");
+    }
+  }
+  return statuses;
 }
 
 // ---------------------------------------------------------------------------
@@ -398,6 +612,11 @@ function summarizeError(raw: string): string {
   if (status && message) return `HTTP ${status}: ${message}`;
   if (status) return `HTTP ${status}`;
   return oneLine.length > 70 ? `${oneLine.slice(0, 69)}…` : oneLine;
+}
+
+/** The message of a thrown value. */
+function errorText(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
 }
 
 // ---------------------------------------------------------------------------
@@ -503,37 +722,53 @@ interface ApplyReport {
   on: [string, number][];
   /** `on` servers came back as top-level tools (see `summarize`). */
   pinned: boolean;
+  /** Vibe mode was on, so `off` and `on` were only recorded: they apply when it ends. */
+  vibe: boolean;
   connected: [string, number][];
   disconnected: string[];
   failed: [string, string][];
 }
 
-/** Pad or truncate a possibly ANSI-styled string to exactly `width` columns. */
-function fit(text: string, width: number): string {
-  if (width <= 0) return "";
-  const shown = visibleWidth(text);
-  if (shown === width) return text;
-  if (shown < width) return text + padding(width - shown);
-  const cut = truncateToWidth(text, width);
-  const cutWidth = visibleWidth(cut);
-  return cutWidth < width ? cut + padding(width - cutWidth) : cut;
+/** The part of an `ApplyReport` that switching tools on and off produces. */
+type AppliedSwitches = Pick<ApplyReport, "off" | "on" | "pinned" | "vibe">;
+
+interface ModalOptions {
+  /** The session has an MCP manager that can connect a server config disables. */
+  canConnect: boolean;
+  /** Vibe mode is on: switching a running server takes effect when it ends. */
+  vibe: boolean;
+  /** Most rows drawn at once; the list scrolls past that. */
+  maxVisible: number;
 }
+
+/** Rounded outline for a host whose theme carries no glyph set. */
+const FALLBACK_BOX: BoxGlyphs = {
+  topLeft: "╭",
+  topRight: "╮",
+  bottomLeft: "╰",
+  bottomRight: "╯",
+  horizontal: "─",
+  vertical: "│",
+  teeLeft: "┤",
+  teeRight: "├",
+};
 
 /**
  * Keyboard-driven server list.
  *
  * Every row is exactly one terminal line and the status column starts at a fixed
  * offset, so moving the cursor never reflows the list — that is the whole reason
- * this is a component rather than a `select()` with `description`s.
+ * this is a view object rather than a `select()` with `description`s.
  */
-class McpModal implements Component {
+class McpModal implements ModalView {
   focused = false;
   #rows: ServerRow[];
-  #canConnect: boolean;
+  #options: ModalOptions;
   /** Names drafted off: switched off this session, or disabled in config and not connected. */
   #draft: Set<string>;
   #done: (result: ModalResult | undefined) => void;
   #theme: ThemeLike;
+  #box: BoxGlyphs;
   #index = 0;
   #scroll = 0;
   /** Row count including the actions appended after the servers. */
@@ -543,41 +778,40 @@ class McpModal implements Component {
   constructor(
     rows: ServerRow[],
     disabled: ReadonlySet<string>,
-    canConnect: boolean,
+    options: ModalOptions,
     theme: ThemeLike,
     done: (r: ModalResult | undefined) => void,
   ) {
     this.#rows = rows;
-    this.#canConnect = canConnect;
+    this.#options = options;
     this.#draft = new Set([...disabled, ...rows.filter(r => r.state === "config-off").map(r => r.name)]);
     this.#theme = theme;
+    this.#box = theme.boxRound ?? theme.symbols?.box ?? FALLBACK_BOX;
     this.#done = done;
     this.#total = rows.length + ACTIONS.length;
     this.#nameWidth = Math.min(28, Math.max(8, ...rows.map(r => r.name.length)));
   }
 
   handleInput(data: string): void {
-    if (matchesKey(data, Key.escape) || matchesKey(data, Key.ctrl("c"))) {
-      this.#done(undefined);
-      return;
-    }
-    if (matchesKey(data, Key.up) || data === "k") {
-      this.#move(-1);
-      return;
-    }
-    if (matchesKey(data, Key.down) || data === "j") {
-      this.#move(1);
-      return;
-    }
-    // Space and Enter are the same gesture: toggle a server, or run an action row.
-    if (matchesKey(data, Key.space) || data === " " || matchesKey(data, Key.enter) || data === "\r" || data === "\n") {
-      this.#activate();
-      return;
+    switch (decodeKey(data)) {
+      case "cancel":
+        this.#done(undefined);
+        return;
+      case "up":
+        this.#move(-1);
+        return;
+      case "down":
+        this.#move(1);
+        return;
+      // Space and Enter are the same gesture: toggle a server, or run an action row.
+      case "toggle":
+        this.#activate();
+        return;
     }
   }
 
-  render(width: number): readonly string[] {
-    const box = this.#theme.boxRound;
+  render(width: number): string[] {
+    const box = this.#box;
     const bar = this.#theme.fg("border", box.vertical);
     const inner = Math.max(0, width - 4);
     const rule = (left: string, right: string) =>
@@ -586,7 +820,7 @@ class McpModal implements Component {
     const lines: string[] = [];
     lines.push(this.#titleRow(width));
 
-    const visible = Math.min(MAX_VISIBLE_ROWS, this.#total);
+    const visible = Math.min(this.#options.maxVisible, this.#total);
     if (this.#index < this.#scroll) this.#scroll = this.#index;
     if (this.#index >= this.#scroll + visible) this.#scroll = this.#index - visible + 1;
 
@@ -604,11 +838,11 @@ class McpModal implements Component {
   invalidate(): void {}
 
   #titleRow(width: number): string {
-    const box = this.#theme.boxRound;
+    const box = this.#box;
     const title = " MCP servers — this session only ";
     const inner = Math.max(0, width - 2);
-    const shown = truncateToWidth(title, Math.max(0, inner - 2));
-    const fill = Math.max(0, inner - 1 - visibleWidth(shown));
+    const shown = cut(title, Math.max(0, inner - 2));
+    const fill = Math.max(0, inner - 1 - Bun.stringWidth(shown));
     return (
       this.#theme.fg("border", box.topLeft + box.horizontal) +
       this.#theme.bold(this.#theme.fg("accent", shown)) +
@@ -620,12 +854,15 @@ class McpModal implements Component {
     const row = this.#rows[this.#index];
     if (row?.state === "not-running") return "no tools registered — nothing to switch this session";
     if (row?.configOff) {
-      if (!isToggleable(row, this.#canConnect)) return "disabled in config — this session has no MCP manager to connect it";
+      if (!isToggleable(row, this.#options.canConnect)) {
+        return "disabled in config — this session has no MCP manager to connect it";
+      }
       return this.#draft.has(row.name)
         ? "disabled in config — switch on to connect it for this session only"
         : "on for this session only — switch off to disconnect it";
     }
-    return "space/enter toggle · ↑↓ move · esc cancel";
+    const keys = "space/enter toggle · ↑↓ move · esc cancel";
+    return this.#options.vibe ? `vibe mode: switches apply when it ends · ${keys}` : keys;
   }
 
   #renderRow(i: number): string {
@@ -640,7 +877,7 @@ class McpModal implements Component {
 
     const row = this.#rows[i]!;
     const off = this.#draft.has(row.name);
-    const toggleable = isToggleable(row, this.#canConnect);
+    const toggleable = isToggleable(row, this.#options.canConnect);
     const marker = toggleable ? (off ? t.fg("dim", "☐") : t.fg("accent", "☑")) : t.fg("dim", "⚠");
     const name = fit(toggleable && !off ? t.fg("text", row.name) : t.fg("dim", row.name), this.#nameWidth);
 
@@ -668,7 +905,7 @@ class McpModal implements Component {
     const action = ACTIONS[this.#index - this.#rows.length];
     if (!action) {
       const row = this.#rows[this.#index];
-      if (!row || !isToggleable(row, this.#canConnect)) return; // informational row
+      if (!row || !isToggleable(row, this.#options.canConnect)) return; // informational row
       if (this.#draft.has(row.name)) this.#draft.delete(row.name);
       else this.#draft.add(row.name);
       return;
@@ -680,16 +917,27 @@ class McpModal implements Component {
       case "all-on":
         this.#draft.clear();
         // Without a manager a config-off server cannot come up, so it stays drafted off.
-        if (!this.#canConnect) for (const row of this.#rows) if (row.state === "config-off") this.#draft.add(row.name);
+        if (!this.#options.canConnect) {
+          for (const row of this.#rows) if (row.state === "config-off") this.#draft.add(row.name);
+        }
         return;
       case "all-off":
-        for (const row of this.#rows) if (isToggleable(row, this.#canConnect)) this.#draft.add(row.name);
+        for (const row of this.#rows) if (isToggleable(row, this.#options.canConnect)) this.#draft.add(row.name);
         return;
       case "cancel":
         this.#done(undefined);
         return;
     }
   }
+}
+
+/** Rows around the server list: frame, separators and footer, plus the status line and editor. */
+const RESERVED_ROWS = 8;
+
+/** How many server rows fit: omp 19 reports its terminal size, omp 18 clips the overlay itself. */
+function visibleRows(ui: UiHostLike): number {
+  const rows = typeof ui.size === "function" ? ui.size().rows : undefined;
+  return rows === undefined ? MAX_VISIBLE_ROWS : Math.max(4, Math.min(MAX_VISIBLE_ROWS, rows - RESERVED_ROWS));
 }
 
 // ---------------------------------------------------------------------------
@@ -745,6 +993,12 @@ export default function mcps(pi: ExtensionAPI): void {
    * Bring the active tool set in line with `nextDisabled` and adopt it as the new
    * state. Always hands `setActiveTools` the complete desired name list.
    *
+   * While vibe mode is on it only adopts the state. Vibe cuts the director's tools
+   * to `read`, `todo` and `vibe_*` and restores the earlier set when it ends, so
+   * there is no MCP tool to drop, and restoring one would hand the director a tool
+   * it is not meant to have. The `mode_changed` handler applies the recorded
+   * switches once vibe ends.
+   *
    * `gone` holds the tools of servers just disconnected. Each disconnect queued a
    * session tool refresh that re-enables every MCP tool, switched-off servers'
    * included, and this snapshot may predate it. So the list is written back
@@ -755,15 +1009,27 @@ export default function mcps(pi: ExtensionAPI): void {
     ctx: CtxLike,
     nextDisabled: ReadonlySet<string>,
     gone: ReadonlySet<string> = new Set(),
-  ): Promise<{ off: [string, number][]; on: [string, number][]; pinned: boolean }> => {
+  ): Promise<AppliedSwitches> => {
+    const groups = toolGroups(ctx);
+    const off: [string, number][] = [];
+    const on: [string, number][] = [];
+
+    if (vibeActive(ctx)) {
+      for (const [name, tools] of groups) {
+        if (nextDisabled.has(name) && !disabled.has(name)) off.push([name, tools.length]);
+        if (!nextDisabled.has(name) && disabled.has(name)) on.push([name, tools.length]);
+      }
+      disabled.clear();
+      for (const name of nextDisabled) disabled.add(name);
+      return { off, on, pinned: false, vibe: true };
+    }
+
     const enabled = pi.getActiveTools();
     const enabledSet = new Set(enabled);
     const drop = new Set<string>(gone);
     const restore: string[] = [];
-    const off: [string, number][] = [];
-    const on: [string, number][] = [];
 
-    for (const [name, tools] of toolGroups(ctx)) {
+    for (const [name, tools] of groups) {
       if (nextDisabled.has(name)) {
         const taken = tools.filter(tool => enabledSet.has(tool));
         if (taken.length === 0) continue;
@@ -794,7 +1060,7 @@ export default function mcps(pi: ExtensionAPI): void {
     disabled.clear();
     for (const name of nextDisabled) disabled.add(name);
     // Restored names land pinned top-level unless a queued tools refresh remounted them first.
-    return { off, on, pinned: restore.length > 0 && gone.size === 0 };
+    return { off, on, pinned: restore.length > 0 && gone.size === 0, vibe: false };
   };
 
   /**
@@ -816,42 +1082,60 @@ export default function mcps(pi: ExtensionAPI): void {
   };
 
   /**
-   * Connect config-off servers through the session's MCP manager, then wait until
+   * Connect config-off servers through the session's MCP manager and wait until
    * every handshake has settled and the session has registered the new tools.
    * Returns the failure text of each server that did not come up.
    */
   const connectNow = async (cwd: string, names: readonly string[]): Promise<Map<string, string>> => {
     const failed = new Map<string, string>();
     if (names.length === 0) return failed;
-    const manager = mcpManager();
-    if (!manager) {
+    const manager = await mcpManager();
+    const mount = manager?.mountServer?.bind(manager);
+    const connect = manager?.connectServers?.bind(manager);
+    if (!manager || (!mount && !connect)) {
       for (const name of names) failed.set(name, "no MCP manager in this session");
       return failed;
     }
-    const definitions = await discoverDefinitions(cwd);
-    const configs: Record<string, ConnectConfig> = {};
-    const sources: Record<string, unknown> = {};
-    for (const name of names) {
-      const server = definitions.get(name);
-      if (!server) {
-        failed.set(name, "MCP discovery found no definition");
-        continue;
-      }
-      configs[name] = toConnectConfig(server);
-      sources[name] = server._source;
-    }
-    const starting = Object.keys(configs);
-    if (starting.length === 0) return failed;
-    for (const name of starting) connecting.add(name);
+    for (const name of names) connecting.add(name);
     try {
-      // 0 waits for each handshake to settle rather than racing the 250 ms startup window, so the result is final.
-      const { errors } = await manager.connectServers(configs, sources, undefined, 0);
-      for (const [name, error] of errors) failed.set(name, summarizeError(error));
-      // New tools reach the session through the manager's tools-changed callback,
-      // which `waitForStartup` drains; only then does the active set list them.
-      await manager.waitForStartup(TOOL_REFRESH_DRAIN_MS);
+      if (mount) {
+        // omp 19: `undefined` has the manager load the definition itself, ignoring
+        // that config disables it. Each mount settles once its tools are published
+        // and the session has listed them, and a failed one leaves nothing mounted.
+        await Promise.all(
+          names.map(async name => {
+            try {
+              await mount(name, undefined);
+            } catch (error) {
+              failed.set(name, summarizeError(errorText(error)));
+            }
+          }),
+        );
+      } else if (connect) {
+        // omp 18: connect a definition discovered here.
+        const definitions = await discoverDefinitions(cwd);
+        const configs: Record<string, ConnectConfig> = {};
+        const sources: Record<string, unknown> = {};
+        for (const name of names) {
+          const server = definitions.get(name);
+          if (!server) {
+            failed.set(name, "MCP discovery found no definition");
+            continue;
+          }
+          configs[name] = toConnectConfig(server);
+          sources[name] = server._source;
+        }
+        if (Object.keys(configs).length > 0) {
+          // 0 waits for each handshake to settle rather than racing the 250 ms startup window, so the result is final.
+          const { errors } = await connect(configs, sources, undefined, 0);
+          for (const [name, error] of errors) failed.set(name, summarizeError(error));
+          // New tools reach the session through the manager's tools-changed callback,
+          // which `waitForStartup` drains; only then does the active set list them.
+          await manager.waitForStartup?.(TOOL_REFRESH_DRAIN_MS);
+        }
+      }
     } finally {
-      for (const name of starting) connecting.delete(name);
+      for (const name of names) connecting.delete(name);
     }
     return failed;
   };
@@ -875,7 +1159,7 @@ export default function mcps(pi: ExtensionAPI): void {
       }
       await serialized(() => apply(ctx, new Set(disabled)));
     })().catch(error => {
-      ctx.ui.notify(`/mcps: ${error instanceof Error ? error.message : String(error)}`, "error");
+      ctx.ui.notify(`/mcps: ${errorText(error)}`, "error");
     });
   };
 
@@ -883,7 +1167,13 @@ export default function mcps(pi: ExtensionAPI): void {
   const disconnect = async (name: string): Promise<void> => {
     connected.delete(name);
     removed.delete(name);
-    await mcpManager()?.disconnectServer(name);
+    const manager = await mcpManager();
+    if (manager?.unmountServer) {
+      // omp 19 rejects for a name that is not a mount (it is configured now, or already gone): not ours to tear down.
+      await manager.unmountServer(name).catch(() => undefined);
+    } else {
+      await manager?.disconnectServer?.(name);
+    }
   };
 
   /**
@@ -910,9 +1200,11 @@ export default function mcps(pi: ExtensionAPI): void {
     }
     for (const name of state.connected) connected.add(name);
     await serialized(() => apply(ctx, state.disabled, gone));
-    const manager = mcpManager();
+    const manager = await mcpManager();
+    if (!manager) return;
+    const statuses = serverStatuses(manager);
     const missing = [...connected].filter(
-      name => !connecting.has(name) && manager?.getConnectionStatus(name) === "disconnected",
+      name => !connecting.has(name) && (statuses.get(name) ?? "disconnected") === "disconnected",
     );
     if (missing.length > 0) connectLater(ctx, missing);
   };
@@ -922,10 +1214,11 @@ export default function mcps(pi: ExtensionAPI): void {
    * which forgets every server this session switched on; bring those back. A
    * server the manager still knows (connected, retrying, or failed) is its to handle.
    */
-  const reconnectDropped = (ctx: CtxLike): void => {
-    const manager = mcpManager();
-    if (!manager || connected.size === 0) return;
-    const known = new Set(manager.getAllServerNames());
+  const reconnectDropped = async (ctx: CtxLike): Promise<void> => {
+    if (connected.size === 0) return;
+    const manager = await mcpManager();
+    if (!manager) return;
+    const known = serverStatuses(manager);
     const dropped = [...connected].filter(name => !known.has(name) && !connecting.has(name));
     if (dropped.length > 0) connectLater(ctx, dropped);
   };
@@ -950,10 +1243,14 @@ export default function mcps(pi: ExtensionAPI): void {
       const caveat = report.pinned ? " — listed top-level until next session start" : "";
       parts.push(`on: ${report.on.map(fmt).join(", ")}${caveat}`);
     }
+    const changed = parts.length;
     if (report.failed.length > 0) {
       parts.push(`failed: ${report.failed.map(([name, error]) => `${name} — ${error}`).join(", ")}`);
     }
-    return parts.length > 0 ? `MCP ${parts.join(" · ")}` : "MCP servers unchanged";
+    if (parts.length === 0) return "MCP servers unchanged";
+    // Whatever changed reaches the director's tools only once vibe mode ends.
+    const note = report.vibe && changed > 0 ? " — vibe mode is on: the director gets this when it ends" : "";
+    return `MCP ${parts.join(" · ")}${note}`;
   };
 
   pi.on("session_start", async (_event, ctx) => {
@@ -969,8 +1266,25 @@ export default function mcps(pi: ExtensionAPI): void {
     await restore(ctx as unknown as CtxLike);
   });
   pi.on("before_agent_start", async (_event, ctx) => {
-    reconnectDropped(ctx as unknown as CtxLike);
+    await reconnectDropped(ctx as unknown as CtxLike);
     await serialized(() => reconcile(ctx as unknown as CtxLike));
+  });
+  /**
+   * When vibe mode ends the host puts the earlier tool set back, and enables every
+   * MCP tool as well if a server connected or refreshed meanwhile. Apply what was
+   * recorded since: drop the tools of switched-off servers it brought back, and
+   * restore those of servers switched on.
+   */
+  pi.on("mode_changed", async (event, ctx) => {
+    const { previous, state } = event as unknown as { previous: ModeStateLike; state: ModeStateLike };
+    if (previous.vibe?.status !== "active" || state.vibe?.status === "active") return;
+    const sessionCtx = ctx as unknown as CtxLike;
+    if (sessionCtx.agent?.kind === "sub") return;
+    const result = await serialized(() => apply(sessionCtx, new Set(disabled)));
+    if (result.off.length > 0 || result.on.length > 0) {
+      const report: ApplyReport = { ...result, connected: [], disconnected: [], failed: [] };
+      sessionCtx.ui.notify(`${summarize(report)} — vibe mode ended`, "info");
+    }
   });
 
   pi.registerCommand("mcps", {
@@ -999,16 +1313,19 @@ export default function mcps(pi: ExtensionAPI): void {
         return;
       }
 
-      const canConnect = mcpManager() !== undefined;
+      const manager = await mcpManager();
+      const canConnect = manager?.mountServer !== undefined || manager?.connectServers !== undefined;
+      const vibe = vibeActive(ctx);
       const picked = await ctx.ui.custom<ModalResult | undefined>(
-        (tui, theme, _keybindings, done) => {
-          const modal = new McpModal(rows, disabled, canConnect, theme, done);
-          tui.setFocus(modal); // overlay mode does not focus for you
-          tui.requestRender();
+        (ui, theme, _keybindings, done) => {
+          const modal = new McpModal(rows, disabled, { canConnect, vibe, maxVisible: visibleRows(ui) }, theme, done);
+          ui.setFocus?.(modal); // omp 18's overlay mode does not focus for you; omp 19 focuses the view itself
+          ui.requestRender?.();
           return modal;
         },
         {
           overlay: true,
+          // Placement for omp 18; omp 19 docks the view at the bottom and takes no placement.
           overlayOptions: { anchor: "center", width: "90%", minWidth: 44, maxHeight: "80%" },
         },
       );

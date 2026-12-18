@@ -39,9 +39,10 @@ Add `--scope project` to install into a single project (writes to
 ### Requirements
 
 An omp build whose extension API provides `ctx.ui.custom()` and
-`pi.getActiveTools()` / `pi.setActiveTools()`, and whose bundled
-`@oh-my-pi/pi-coding-agent/mcp` exposes `MCPManager.instance()` with
-`connectServers()` / `waitForStartup()`. Verified against **omp 18.4.3**.
+`pi.getActiveTools()` / `pi.setActiveTools()`. Switching on a server that config
+disables also needs a bundled `@oh-my-pi/pi-coding-agent/mcp` whose
+`MCPManager.instance()` has `mountServer()` (omp 19) or `connectServers()` /
+`waitForStartup()` (omp 18). Verified against **omp 18.18.7** and **omp 19.8.2**.
 
 ## Manage
 
