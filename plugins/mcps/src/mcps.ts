@@ -1066,10 +1066,14 @@ export default function mcps(pi: ExtensionAPI): void {
   /**
    * Re-assert the switched-off servers.
    *
-   * Interactive MCP discovery finishes after `session_start`, and reconnects and
-   * `tools/list_changed` each re-register a server's tools through
-   * `refreshMCPTools`, which enables everything it binds. Without this the model
-   * would silently get a switched-off server back mid-session.
+   * Interactive MCP discovery finishes after `session_start`, and a slow server's
+   * first connect, a reconnect and `tools/list_changed` each re-register a server's
+   * tools through `refreshMCPTools`, which enables what it binds. That can land at
+   * any moment, including while a prompt's tool loop is running. Without this the
+   * model would silently get a switched-off server back, in the tool list and in
+   * the `xd://` catalog. It runs before each prompt and after each tool: the host
+   * reads the tool list while it builds a model request, ahead of the `turn_start`
+   * handlers, and these are the last awaited hooks before that.
    */
   const reconcile = async (ctx: CtxLike): Promise<void> => {
     if (disabled.size === 0) return;
@@ -1268,6 +1272,13 @@ export default function mcps(pi: ExtensionAPI): void {
   pi.on("before_agent_start", async (_event, ctx) => {
     await reconnectDropped(ctx as unknown as CtxLike);
     await serialized(() => reconcile(ctx as unknown as CtxLike));
+  });
+  // `before_agent_start` covers the first request of a prompt. Later requests of its
+  // tool loop follow a tool result, which the host awaits all handlers of first.
+  pi.on("tool_result", async (_event, ctx) => {
+    const sessionCtx = ctx as unknown as CtxLike;
+    if (sessionCtx.agent?.kind === "sub") return;
+    await serialized(() => reconcile(sessionCtx));
   });
   /**
    * When vibe mode ends the host puts the earlier tool set back, and enables every

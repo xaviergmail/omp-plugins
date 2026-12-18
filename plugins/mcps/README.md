@@ -42,10 +42,15 @@ records the exact names it removed per server, so switching back on restores onl
 what it took away — never a tool that `/tools`, `--tools`, or plan mode
 deliberately left inactive.
 
-Interactive MCP discovery finishes *after* `session_start`, and reconnects and
-`tools/list_changed` re-register a server's tools through `refreshMCPTools`, which
-enables everything it binds. A `before_agent_start` handler therefore re-asserts
-the switched-off set once per turn.
+Interactive MCP discovery finishes *after* `session_start`, and a slow server's
+first connect, a reconnect and `tools/list_changed` re-register a server's tools
+through `refreshMCPTools`, which enables what it binds. That can land at any
+moment, including while a prompt's tool loop is running. The extension therefore
+re-asserts the switched-off set before each prompt (`before_agent_start`) and after
+each tool (`tool_result`): the host reads the tool list while it builds a model
+request, ahead of any `turn_start` handler, and these are the last awaited hooks
+before that. Without it the model would see a switched-off server again, in its
+tool list and in the `xd://` catalog.
 
 The choice is recorded as a custom session entry, so it survives a session resume,
 branch, or `/tree` navigation. `/new` starts with every server as config has it,
